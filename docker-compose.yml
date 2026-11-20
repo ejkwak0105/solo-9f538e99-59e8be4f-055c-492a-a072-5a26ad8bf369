@@ -24,6 +24,7 @@ services:
       BLOCK_CONFIRM_SECONDS: "8"
       RELEASE_WAIT_SECONDS: "10"
       DRILL_TTL_SECONDS: "1800"
+      MIGRATION_LOCK_TIMEOUT_MS: "3000"
       LOG_LEVEL: INFO
     ports:
       - "8000:8000"

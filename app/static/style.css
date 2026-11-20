@@ -136,3 +136,88 @@ main { padding: 20px 28px 60px; max-width: 1180px; margin: 0 auto; }
 
 .hint { color: var(--muted); font-size: 12px; }
 .empty p { color: var(--muted); margin: 0; }
+
+/* --- navigation ------------------------------------------------------- */
+.tabs { display: flex; gap: 6px; margin: 4px 0 10px; }
+.tab {
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 13px;
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel);
+}
+.tab:hover { color: var(--text); border-color: var(--accent); }
+.tab-active { color: var(--text); border-color: var(--accent); background: var(--panel-2); }
+
+/* --- seconds -> milliseconds migration -------------------------------- */
+.rules { margin: 0; padding-left: 20px; font-size: 13px; color: #c9d6e5; }
+.rules li { margin: 4px 0; }
+
+.sqlbox {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  background: #0b1016;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  overflow-x: auto;
+  color: #c9d6e5;
+  line-height: 1.6;
+}
+
+.statgrid, .batch-nums { display: flex; gap: 12px; flex-wrap: wrap; margin: 8px 0 14px; }
+.stat {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 14px;
+  min-width: 120px;
+}
+.stat-num { display: block; font-size: 22px; font-weight: 650; }
+.stat-label { color: var(--muted); font-size: 12px; }
+.stat-warn .stat-num { color: var(--warn); }
+
+.backfill-form {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+  font-size: 13px;
+}
+.backfill-form input[type="number"] {
+  width: 90px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 8px;
+}
+
+.batch-result {
+  margin-top: 14px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+.filled-list { margin: 0; }
+
+.rows-tbl td { vertical-align: top; }
+.row-highlight { background: #1b2b3d; }
+.row-missing td { background: rgba(245, 185, 66, .04); }
+
+.write-cell { min-width: 220px; }
+.write-form { display: flex; gap: 6px; align-items: center; margin: 2px 0; }
+.write-form label { width: 72px; }
+.input-num {
+  width: 84px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 6px;
+  font-size: 12px;
+}
+.btn-sm { padding: 3px 10px; font-size: 12px; }
+

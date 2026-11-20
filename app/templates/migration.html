@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>秒 → 毫秒迁移演练台</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>秒 → 毫秒迁移演练台</h1>
+  <p class="sub">部署耗时开始记毫秒：两版客户端同时在线，旧端仍读写整秒，新端读写毫秒。</p>
+  <nav class="tabs">
+    <a href="/" class="tab">行锁演练</a>
+    <a href="/migration" class="tab tab-active">秒 → 毫秒迁移</a>
+  </nav>
+</header>
+
+<main>
+{% if error %}<div class="banner banner-error" role="alert">{{ error }}</div>{% endif %}
+{% if message %}<div class="banner banner-ok" role="status">{{ message }}</div>{% endif %}
+
+<section class="panel">
+  <h2>兼容规则（两张客户端同时在线）</h2>
+  <ul class="rules">
+    <li><strong>旧端</strong>只会普通 SQL 读写 <span class="mono">duration_seconds</span>（整秒列）。</li>
+    <li><strong>新端</strong>读写 <span class="mono">duration_ms</span>；该列为空时按 <span class="mono">秒 × 1000</span> 读取。</li>
+    <li>新端写入毫秒后，数据库把整秒列维护为 <span class="mono">floor(毫秒 / 1000)</span>，旧端读到向下取整的秒数（1750 ms → 1 s）。</li>
+    <li>旧端写回它读到的整秒时，保留原毫秒值（1 s 写回仍是 1750 ms）；旧端改了秒值则按整秒换算（改成 2 s → 2000 ms）。</li>
+    <li>补齐只填 <span class="mono">duration_ms IS NULL</span> 的旧记录，不覆盖已写入的毫秒值。</li>
+  </ul>
+  <pre class="sqlbox mono small">旧端：UPDATE deploy_duration_sample SET duration_seconds = &lt;秒&gt; WHERE deploy_no = &lt;编号&gt;;
+新端：UPDATE deploy_duration_sample
+      SET duration_ms = &lt;毫秒&gt;, duration_seconds = (&lt;毫秒&gt; / 1000)::integer
+      WHERE deploy_no = &lt;编号&gt;;
+读取：旧端 duration_seconds ／ 新端 COALESCE(duration_ms, duration_seconds * 1000)</pre>
+</section>
+
+<section class="panel" id="migration-stats"
+         data-total="{{ stats.total }}"
+         data-backfilled="{{ stats.backfilled }}"
+         data-missing="{{ stats.missing }}">
+  <div class="panel-head">
+    <h2>补齐进度</h2>
+    <span class="hint">进度保存在 PostgreSQL，重启 Web 后仍可继续补齐。</span>
+  </div>
+  <div class="statgrid">
+    <div class="stat"><span class="stat-num">{{ stats.total }}</span><span class="stat-label">样例行总数</span></div>
+    <div class="stat"><span class="stat-num">{{ stats.backfilled }}</span><span class="stat-label">已有毫秒值</span></div>
+    <div class="stat stat-warn"><span class="stat-num" id="missing-count">{{ stats.missing }}</span><span class="stat-label">仍缺毫秒值</span></div>
+  </div>
+
+  <form method="post" action="/migration/backfill" class="backfill-form">
+    <label for="batch_limit">每批行数（1–{{ max_backfill_batch }}，点一次「补齐」最多补 {{ max_backfill_batch }} 行）</label>
+    <input type="number" id="batch_limit" name="batch_limit" class="mono"
+           min="1" max="{{ max_backfill_batch }}" step="1" value="{{ batch_limit }}">
+    <button type="submit" class="btn btn-primary">补齐</button>
+    <span class="hint">使用 FOR UPDATE SKIP LOCKED：被其他事务锁住的行会跳过，留待后续批次。</span>
+  </form>
+
+  {% if result %}
+  <div class="batch-result" id="batch-result">
+    <div class="batch-nums">
+      <div class="stat"><span class="stat-num">{{ result.filled }}</span><span class="stat-label">本批实际补齐行数</span></div>
+      <div class="stat stat-warn"><span class="stat-num">{{ result.remaining }}</span><span class="stat-label">剩余缺失行数</span></div>
+    </div>
+    {% if result.filled_rows %}
+    <p class="meta">本批补平行（整秒 × 1000）：</p>
+    <p class="filled-list">
+      {% for f in result.filled_rows %}
+      <span class="tag mono">#{{ f.deploy_no }} → {{ f.duration_ms }} ms</span>
+      {% endfor %}
+    </p>
+    {% endif %}
+  </div>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>样例表 <span class="mono small">deploy_duration_sample</span></h2>
+    <span class="hint">“旧端读数 / 新端读数”由数据库按上述兼容规则实际算出。</span>
+  </div>
+
+  <table class="tbl rows-tbl">
+    <thead>
+      <tr>
+        <th>部署编号</th>
+        <th>服务</th>
+        <th>整秒列（存储）</th>
+        <th>毫秒列（存储）</th>
+        <th>旧端实际读到</th>
+        <th>新端实际读到</th>
+        <th>是否已补齐</th>
+        <th>最后写入</th>
+        <th>模拟写入（两种客户端）</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for row in rows %}
+      <tr id="row-{{ row.deploy_no }}" data-deploy-no="{{ row.deploy_no }}" class="{% if highlight == row.deploy_no %}row-highlight{% endif %} {% if not row.backfilled %}row-missing{% endif %}">
+        <td class="mono">#{{ row.deploy_no }}</td>
+        <td>{{ row.service }}</td>
+        <td class="mono">{{ row.duration_seconds }} s</td>
+        <td class="mono">
+          {% if row.duration_ms is not none %}{{ row.duration_ms }} ms{% else %}<span class="tag tag-warn">缺失</span>{% endif %}
+        </td>
+        <td class="mono" data-legacy-read>{{ row.legacy_read_seconds }} s</td>
+        <td class="mono" data-new-read>{{ row.new_read_ms }} ms</td>
+        <td>
+          {% if row.backfilled %}<span class="tag tag-ok">已补齐</span>
+          {% else %}<span class="tag tag-bad">未补齐</span>{% endif %}
+        </td>
+        <td class="small">
+          {{ {'seed': '初始旧记录', 'legacy': '旧客户端', 'new': '新客户端', 'backfill': '补齐'}.get(row.last_writer, row.last_writer) }}<br>{{ row.updated_at }}
+        </td>
+        <td class="write-cell">
+          <form method="post" action="/migration/write" class="write-form">
+            <input type="hidden" name="deploy_no" value="{{ row.deploy_no }}">
+            <input type="hidden" name="client" value="legacy">
+            <label class="small">旧端写整秒</label>
+            <input type="number" name="value" class="mono input-num" min="0" step="1"
+                   value="{{ row.legacy_read_seconds }}" aria-label="旧客户端写入的秒数">
+            <button type="submit" class="btn btn-sm">写回</button>
+          </form>
+          <form method="post" action="/migration/write" class="write-form">
+            <input type="hidden" name="deploy_no" value="{{ row.deploy_no }}">
+            <input type="hidden" name="client" value="new">
+            <label class="small">新端写毫秒</label>
+            <input type="number" name="value" class="mono input-num" min="0" step="1"
+                   value="{{ row.new_read_ms }}" aria-label="新客户端写入的毫秒数">
+            <button type="submit" class="btn btn-sm">写入</button>
+          </form>
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="9" class="hint">样例表为空。</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="panel">
+  <h2>接口</h2>
+  <ul class="rules mono small">
+    <li>GET /api/migration/state</li>
+    <li>POST /api/migration/write（表单：deploy_no, client=legacy|new, value）</li>
+    <li>POST /api/migration/backfill（表单：batch_limit，可选，最大 {{ max_backfill_batch }}）</li>
+  </ul>
+</section>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

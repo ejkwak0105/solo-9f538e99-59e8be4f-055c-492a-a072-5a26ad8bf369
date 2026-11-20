@@ -78,3 +78,71 @@ TEST_DATABASE_URL=postgresql://postgres@localhost/postgres pytest -q
 - `POST /drill/{id}/release`、`POST /drill/{id}/end`（表单，含 `token`）
 - `GET /api/state`、`GET /api/drills/{id}`、`POST /api/drills/{id}/release|end`（JSON）
 - `GET /healthz`
+
+---
+
+# 部署耗时「秒 → 毫秒」迁移演练
+
+同一个 Web 应用里的第二个演练页：`/migration`。部署耗时开始记毫秒后，
+旧客户端仍只读写整秒列，新客户端读写毫秒列，两版客户端必须同时可用。
+
+## 样例表
+
+启动时创建并填充 `deploy_duration_sample`（30 行，部署编号 `1001`–`1030`），
+其中 **旧记录（`duration_ms IS NULL`）是刻意保留的待迁移数据**：
+
+| 列 | 说明 |
+| --- | --- |
+| `deploy_no` | 部署编号（主键） |
+| `service` | 服务名 |
+| `duration_seconds` | 旧客户端使用的整秒列；新端写入时维护为 `floor(ms / 1000)` |
+| `duration_ms` | 新客户端使用的毫秒列，旧记录为 `NULL` |
+| `last_writer` | 最后一次写入来自 `legacy` / `new` / `backfill` |
+
+已存在的样例表和已补齐的值在重启后都不会被重置，补齐进度以 PostgreSQL 为准。
+
+## 兼容规则（由数据库保证）
+
+- **旧端**执行普通 SQL：`UPDATE … SET duration_seconds = ?`。
+- **新端**写毫秒，并同时把 `duration_seconds` 写成 `floor(毫秒 / 1000)`，
+  所以旧端读到向下取整的秒数（1750 ms → 1 s）。
+- 新端读取：`COALESCE(duration_ms, duration_seconds * 1000)`，毫秒列为空时按秒换算。
+- 旧端写回时由 `BEFORE UPDATE OF duration_seconds` 触发器处理：
+  - 写回的整秒等于原毫秒向下取整的秒数 → **保留原毫秒值**（1750 ms 写回 1 s 仍是 1750 ms）；
+  - 改了秒数 → 按整秒换算（改成 2 s → 2000 ms）。
+- 页面上每一行的「旧端实际读到 / 新端实际读到」都由数据库针对当前存储值算出，
+  不是前端推算。
+
+## 补齐
+
+- 点一次「补齐」执行一个事务，最多 20 行（表单里可选 1–20）。
+- `FOR UPDATE SKIP LOCKED` 跳过被其他事务锁住的行；它们仍是 `NULL`，后续批次仍会补。
+- 只更新 `duration_ms IS NULL` 的行，并在 `UPDATE` 中再次检查，因此期间由新端写入的
+  毫秒值不会被覆盖。
+- 页面显示**本批实际补齐行数**和**剩余缺失行数**；任何一步失败都会回滚整批并在页面提示。
+- 进度完全保存在 PostgreSQL，重启 Web 后可继续补齐。
+
+## 接口（迁移页）
+
+- `GET /migration`（页面）、`POST /migration/write`、`POST /migration/backfill`（表单）
+- `GET /api/migration/state`
+- `POST /api/migration/write`（表单：`deploy_no`、`client=legacy|new`、`value`）
+- `POST /api/migration/backfill`（表单：`batch_limit`，可选，上限 20）
+
+## 配置（迁移页）
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `MIGRATION_LOCK_TIMEOUT_MS` | `3000` | 页面模拟写入等待行锁的上限，超时则提示该行被其他事务锁定 |
+
+## 测试（迁移页）
+
+`tests/test_migration.py` 使用独立角色/数据库（同样需要真实 PostgreSQL）：
+
+```bash
+TEST_DATABASE_URL=postgresql://postgres@localhost/postgres pytest -q
+```
+
+覆盖：新端写 1750 ms → 旧端读 1 s；旧端写回 1 s 保留 1750 ms；旧端改 2 s → 新端读 2000 ms；
+毫秒列为空时新端按秒换算；单批上限 20；跳过被锁行且后续批次可补；不覆盖期间写入的毫秒值；
+失败回滚整批并提示；重启后继续补齐；页面展示两端读数与补齐结果。

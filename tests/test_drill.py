@@ -19,6 +19,8 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
+from dbhelpers import provision
+
 ADMIN_URL = os.environ.get("TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(
     not ADMIN_URL, reason="TEST_DATABASE_URL not set; real-database tests skipped"
@@ -29,22 +31,10 @@ PASSWORD = "lock_drill_test"
 DB = "lock_drill_test"
 
 
-def _provision() -> str:
-    assert ADMIN_URL
-    with psycopg.connect(ADMIN_URL, autocommit=True) as conn:
-        conn.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
-        try:
-            conn.execute(f"CREATE ROLE {ROLE} LOGIN PASSWORD '{PASSWORD}'")
-        except psycopg.errors.DuplicateObject:
-            pass
-        conn.execute(f"CREATE DATABASE {DB} OWNER {ROLE}")
-        conn.execute(f"GRANT CREATE, USAGE ON SCHEMA public TO {ROLE}")
-    return ADMIN_URL.replace("/postgres", f"/{DB}", 1)
-
-
 @pytest.fixture(scope="session")
 def database_url() -> str:
-    return _provision()
+    assert ADMIN_URL
+    return provision(ADMIN_URL, ROLE, PASSWORD, DB)
 
 
 @pytest.fixture()

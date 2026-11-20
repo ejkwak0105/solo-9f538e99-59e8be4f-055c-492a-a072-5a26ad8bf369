@@ -39,6 +39,9 @@ class Settings:
     refused_wait_seconds: float
     # Abandoned active drills are cleaned up after this many seconds.
     drill_ttl_seconds: float
+    # How long a simulated client write waits for a row lock before reporting
+    # that the row is locked by another transaction.
+    migration_lock_timeout_ms: int = 3000
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -52,6 +55,7 @@ class Settings:
             release_wait_seconds=_float_env("RELEASE_WAIT_SECONDS", 10.0),
             refused_wait_seconds=_float_env("REFUSED_WAIT_SECONDS", 2.0),
             drill_ttl_seconds=_float_env("DRILL_TTL_SECONDS", 1800.0),
+            migration_lock_timeout_ms=_int_env("MIGRATION_LOCK_TIMEOUT_MS", 3000),
         )
 
 

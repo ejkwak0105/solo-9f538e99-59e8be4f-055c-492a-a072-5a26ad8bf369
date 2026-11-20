@@ -16,6 +16,14 @@ from fastapi.templating import Jinja2Templates
 from .config import settings
 from .db import connect, ensure_schema
 from .drill import DrillError, store
+from .migration import (
+    MAX_BACKFILL_BATCH,
+    MigrationError,
+    backfill_batch,
+    ensure_migration_schema,
+    overview as migration_overview,
+    simulate_write,
+)
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -38,6 +46,20 @@ async def lifespan(_app: FastAPI):
             logger.warning("database not ready (attempt %s): %s", attempt, exc)
             if attempt == 30:
                 raise
+            time.sleep(1)
+    # The migration drill must not stop the row-lock drill from booting; if it
+    # cannot be prepared the migration page reports the database error.
+    for attempt in range(1, 11):
+        try:
+            ensure_migration_schema()
+            logger.info("migration schema ready")
+            break
+        except Exception as exc:
+            logger.warning(
+                "migration schema not ready (attempt %s): %s", attempt, exc
+            )
+            if attempt == 10:
+                logger.error("could not prepare the migration sample table")
             time.sleep(1)
     # Any session naming this app instance is a leftover from a previous
     # process (a restart loses the in-memory registry): end it and start clean.
@@ -68,7 +90,7 @@ app = FastAPI(title="PostgreSQL 行锁演练台", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
 
 
-def _json_error(exc: DrillError) -> JSONResponse:
+def _json_error(exc: DrillError | MigrationError) -> JSONResponse:
     return JSONResponse(
         {"ok": False, "error": str(exc), "kind": type(exc).__name__},
         status_code=getattr(exc, "status_code", 400),
@@ -202,6 +224,130 @@ async def api_end(drill_id: str, token: str = Form(...)) -> JSONResponse:
     except DrillError as exc:
         return _json_error(exc)
     return JSONResponse({"ok": True, "drill": store.snapshot(store.require(drill_id))})
+
+
+def _render_migration(
+    request: Request,
+    *,
+    message: str | None = None,
+    error: str | None = None,
+    highlight: int | None = None,
+    result: dict[str, Any] | None = None,
+    status_code: int = 200,
+) -> HTMLResponse:
+    page_error = error
+    try:
+        data = migration_overview()
+    except MigrationError as exc:
+        data = {"rows": [], "stats": {"total": 0, "backfilled": 0, "missing": 0}}
+        page_error = page_error or str(exc)
+        status_code = max(status_code, exc.status_code)
+    context: dict[str, Any] = {
+        "request": request,
+        "rows": data["rows"],
+        "stats": data["stats"],
+        "batch_limit": data["batch_limit"],
+        "max_backfill_batch": MAX_BACKFILL_BATCH,
+        "highlight": highlight,
+        "result": result,
+        "message": message,
+        "error": page_error,
+    }
+    return templates.TemplateResponse(
+        request, "migration.html", context, status_code=status_code
+    )
+
+
+# ---------------------------------------------------------------------------
+# Deploy-duration migration drill (seconds -> milliseconds)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/migration", response_class=HTMLResponse)
+async def migration_page(request: Request) -> HTMLResponse:
+    return _render_migration(request)
+
+
+@app.post("/migration/write", response_class=HTMLResponse)
+async def migration_write(
+    request: Request,
+    deploy_no: int = Form(...),
+    client: str = Form(...),
+    value: int = Form(...),
+) -> HTMLResponse:
+    try:
+        outcome = simulate_write(deploy_no, client, value)
+    except MigrationError as exc:
+        return _render_migration(
+            request,
+            error=str(exc),
+            highlight=deploy_no,
+            status_code=exc.status_code,
+        )
+    row = outcome["row"]
+    version = "旧客户端（整秒）" if outcome["client"] == "legacy" else "新客户端（毫秒）"
+    message = (
+        f"{version}已写入部署 #{deploy_no}。"
+        f"旧端实际读到 {row['legacy_read_seconds']} 秒，"
+        f"新端实际读到 {row['new_read_ms']} 毫秒，"
+        + ("该行毫秒值已存在。" if row["backfilled"] else "该行毫秒值仍缺失（等待补齐）。")
+    )
+    return _render_migration(request, message=message, highlight=deploy_no)
+
+
+@app.post("/migration/backfill", response_class=HTMLResponse)
+async def migration_backfill(
+    request: Request,
+    batch_limit: int = Form(MAX_BACKFILL_BATCH),
+) -> HTMLResponse:
+    try:
+        result = backfill_batch(batch_limit)
+    except MigrationError as exc:
+        return _render_migration(request, error=str(exc), status_code=exc.status_code)
+    if result["filled"]:
+        message = (
+            f"本批实际补齐 {result['filled']} 行，"
+            f"剩余缺失 {result['remaining']} 行。"
+        )
+    else:
+        message = (
+            "本批没有可补齐的行（缺失的行可能正被其他事务锁定，"
+            f"剩余缺失 {result['remaining']} 行）。"
+        )
+    return _render_migration(
+        request, message=message, result=result, status_code=200
+    )
+
+
+@app.get("/api/migration/state", response_class=JSONResponse)
+async def api_migration_state() -> JSONResponse:
+    try:
+        data = migration_overview()
+    except MigrationError as exc:
+        return _json_error(exc)
+    return JSONResponse({"ok": True, **data})
+
+
+@app.post("/api/migration/backfill", response_class=JSONResponse)
+async def api_migration_backfill(batch_limit: int = Form(MAX_BACKFILL_BATCH)) -> JSONResponse:
+    try:
+        result = backfill_batch(batch_limit)
+    except MigrationError as exc:
+        return _json_error(exc)
+    return JSONResponse({"ok": True, **result})
+
+
+@app.post("/api/migration/write", response_class=JSONResponse)
+async def api_migration_write(
+    deploy_no: int = Form(...),
+    client: str = Form(...),
+    value: int = Form(...),
+) -> JSONResponse:
+    try:
+        outcome = simulate_write(deploy_no, client, value)
+    except MigrationError as exc:
+        return _json_error(exc)
+    return JSONResponse({"ok": True, **outcome})
 
 
 @app.get("/healthz", response_class=JSONResponse)
